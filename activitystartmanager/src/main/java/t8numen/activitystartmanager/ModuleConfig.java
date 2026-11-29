@@ -56,6 +56,7 @@ public final class ModuleConfig {
     public static final long ASK_TIMEOUT_MS = 15000L;
     public static final int MAX_ALLOW_RECORDS = 16;
     public static final int MAX_RECENT_RECORDS = 50;
+    public static final String REASON_START_ACTIVITY_AS_CALLER = "startActivityAsCaller";
     public static final String EXTRA_INTERNAL_REPLAY =
             MODULE_PACKAGE + ".extra.INTERNAL_REPLAY";
     public static final String EXTRA_ASK_REQUEST_ID =

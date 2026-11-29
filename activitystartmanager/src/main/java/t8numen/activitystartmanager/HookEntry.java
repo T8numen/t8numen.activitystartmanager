@@ -105,7 +105,7 @@ public class HookEntry implements IXposedHookLoadPackage {
         SystemServerBridge.ensureReceivers(systemContext);
 
         boolean internalReplay = intent.getBooleanExtra(ModuleConfig.EXTRA_INTERNAL_REPLAY, false);
-        ActivityRef sourceRef = resolveSourceRef(activityRecordClass, resultTo, callingPackage);
+        ActivityRef sourceRef = resolveSourceRef(activityRecordClass, resultTo, callingPackage, systemContext, request);
         if (sourceRef == null) {
             sourceRef = resolveSourceRefFromCallingUid(systemContext, request);
         }
@@ -210,7 +210,8 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private ActivityRef resolveSourceRef(Class<?> activityRecordClass, IBinder resultTo, String callingPackage) {
+    private ActivityRef resolveSourceRef(Class<?> activityRecordClass, IBinder resultTo, String callingPackage,
+            Context systemContext, ActivityStarterRequestCompat request) {
         Object sourceRecord = null;
         if (resultTo != null) {
             try {
@@ -219,12 +220,106 @@ public class HookEntry implements IXposedHookLoadPackage {
                 LogUtil.writeLog("resolve source activity from resultTo failed: " + throwable);
             }
         }
-        if (sourceRecord != null) {
-            String shortComponentName = (String) XposedHelpers.getObjectField(sourceRecord, "shortComponentName");
-            String packageName = (String) XposedHelpers.getObjectField(sourceRecord, "packageName");
-            return ActivityRef.fromShortComponent(packageName, shortComponentName);
+        if (sourceRecord == null) {
+            return ActivityRef.fromPackage(callingPackage);
         }
-        return ActivityRef.fromPackage(callingPackage);
+        String packageName = (String) XposedHelpers.getObjectField(sourceRecord, "packageName");
+        String shortComponentName = (String) XposedHelpers.getObjectField(sourceRecord, "shortComponentName");
+
+        // A start delegated through the system resolver/chooser (startActivityAsCaller)
+        // carries the resolver's own ActivityRecord in resultTo, so attributing the start
+        // to that record hides the real origin behind a system app and the wildcard
+        // patterns ("*") — which deliberately skip system apps — never match it. Measured
+        // on HyperOS (2026-11-29): Zhihu splash-ad jumps delegated by the resolver
+        // resolved to com.android.intentresolver and passed every rule without a trace.
+        //
+        // Re-attribute such starts to the resolver's launched origin, but only when the
+        // delegation is fully confirmed; anything inconclusive keeps the system
+        // attribution, so system-internal flows are never newly intercepted:
+        //  1. the delegating surface is confirmed to be a system app in the user space of
+        //     its own record (successful ApplicationInfo query AND the queried uid matches
+        //     the record's uid — a failed lookup or a same-named package from a different
+        //     user space is not evidence);
+        //  2. the request came through the framework delegation entry
+        //     (Request.reason == "startActivityAsCaller");
+        //  3. the request's calling identity matches the record's original launcher
+        //     identity, both being valid non-negative uids
+        //     (startActivityAsCaller builds the request from launchedFromPackage and
+        //     launchedFromUid, so this holds by construction and rejects starts the system
+        //     surface initiated on its own);
+        //  4. the origin package is confirmed to be a non-system app in the user space of
+        //     its own uid.
+        //
+        // Only the origin package can be restored; the original Activity class of the
+        // delegated start is not recoverable, so component-exact source rules do not
+        // match delegated starts.
+        int surfaceUid = -1;
+        int surfaceUserId = -1;
+        try {
+            surfaceUid = (Integer) XposedHelpers.callMethod(sourceRecord, "getUid");
+            surfaceUserId = XposedHelpers.getIntField(sourceRecord, "mUserId");
+        } catch (Throwable throwable) {
+            LogUtil.writeLog("resolve source record identity failed: " + throwable);
+        }
+        boolean confirmedSystem = surfaceUid >= 0 && surfaceUserId >= 0
+                && Boolean.TRUE.equals(isConfirmedSystemAppInUser(systemContext, packageName,
+                        surfaceUserId, surfaceUid));
+        boolean delegated = confirmedSystem
+                && request != null
+                && ModuleConfig.REASON_START_ACTIVITY_AS_CALLER.equals(request.getReason());
+        if (delegated) {
+            String originPackage = (String) XposedHelpers.getObjectField(sourceRecord, "launchedFromPackage");
+            int originUid = XposedHelpers.getIntField(sourceRecord, "launchedFromUid");
+            delegated = originPackage != null
+                    && request.getCallingUidRaw() >= 0
+                    && originUid == request.getCallingUidRaw()
+                    && originUid >= 0
+                    && Boolean.FALSE.equals(isConfirmedSystemAppInUser(systemContext, originPackage,
+                            originUid / 100000, originUid));
+        }
+        if (delegated) {
+            return ActivityRef.fromPackage((String) XposedHelpers.getObjectField(sourceRecord, "launchedFromPackage"));
+        }
+        return ActivityRef.fromShortComponent(packageName, shortComponentName);
+    }
+
+    /** Tri-state system-app check inside one user space: TRUE/FALSE on a successful
+     * ApplicationInfo query whose uid equals the uid of the identity being verified, null
+     * otherwise (query failure, package absent for that user, or a same-named package from
+     * a different user space). A failed lookup and a mismatched uid are both "unknown" —
+     * neither is evidence of a system app, and isSystemPackage's fail-open-to-false must
+     * not decide re-attribution. */
+    private Boolean isConfirmedSystemAppInUser(Context context, String packageName, int userId, int expectedUid) {
+        if (context == null || packageName == null || userId < 0 || expectedUid < 0) {
+            return null;
+        }
+        if (HookPackagePolicy.PACKAGE_ANDROID.equals(packageName)) {
+            return Boolean.TRUE;
+        }
+        try {
+            Object info;
+            try {
+                info = XposedHelpers.callMethod(context.getPackageManager(),
+                        "getApplicationInfoAsUser", packageName, 0, userId);
+            } catch (Throwable userApiUnavailable) {
+                // Fallback queries the default user space; the uid match below turns a
+                // same-named package from a different user into "unknown" instead of
+                // letting its flags decide.
+                info = context.getPackageManager().getApplicationInfo(packageName, 0);
+            }
+            if (!(info instanceof ApplicationInfo)) {
+                return null;
+            }
+            ApplicationInfo applicationInfo = (ApplicationInfo) info;
+            if (applicationInfo.uid != expectedUid) {
+                return null;
+            }
+            return isSystemUid(applicationInfo.uid)
+                    || (applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                    || (applicationInfo.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
+        } catch (Throwable throwable) {
+            return null;
+        }
     }
 
     private ActivityRef resolveSourceRefFromCallingUid(Context context, ActivityStarterRequestCompat request) {
