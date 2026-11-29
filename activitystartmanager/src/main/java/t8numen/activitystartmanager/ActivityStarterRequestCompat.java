@@ -49,6 +49,16 @@ final class ActivityStarterRequestCompat {
         return callingUid;
     }
 
+    /** The request's own callingUid without the realCallingUid fallback. Delegation
+     * attribution compares this raw identity against the delegating record. */
+    int getCallingUidRaw() {
+        return safeGetIntField("callingUid", -1);
+    }
+
+    String getReason() {
+        return (String) safeGetField("reason");
+    }
+
     void setIntent(Intent intent) {
         safeSetField("intent", intent);
     }
